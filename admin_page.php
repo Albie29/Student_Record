@@ -12,6 +12,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         die("DB connect error: " . $mysqli->connect_error);
     }
 
+    // --- NEW: update record via AJAX or form ---
+    if (isset($_POST['updateRecord'])) {
+        $id = (int)($_POST['id'] ?? 0);
+        $date = $_POST['date'] ?? null;
+        $name = $_POST['name'] ?? '';
+        $section = $_POST['section'] ?? '';
+        $violation_type = $_POST['violation_type'] ?? '';
+        $offense = $_POST['offense'] ?? '';
+        $remarks = $_POST['remarks'] ?? '';
+        $action_taken = $_POST['action_taken'] ?? '';
+
+        $stmt = $mysqli->prepare("UPDATE students SET date = ?, name = ?, section = ?, violation_type = ?, offense = ?, remarks = ?, action_taken = ? WHERE id = ?");
+        $stmt->bind_param("sssssssi", $date, $name, $section, $violation_type, $offense, $remarks, $action_taken, $id);
+        if (!$stmt->execute()) {
+            echo json_encode(['success' => false, 'error' => $stmt->error]);
+        } else {
+            echo json_encode(['success' => true]);
+        }
+        $stmt->close();
+        $mysqli->close();
+        exit();
+    }
+
     // Add new record
     if (isset($_POST['addRecord'])) {
         $date = $_POST['date'] ?? null;
@@ -25,9 +48,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt = $mysqli->prepare("INSERT INTO students (date, name, section, violation_type, offense, remarks, action_taken, archived) VALUES (?, ?, ?, ?, ?, ?, ?, 0)");
         $stmt->bind_param("sssssss", $date, $name, $section, $violation_type, $offense, $remarks, $action_taken);
         if (!$stmt->execute()) {
+            error_log('Student insert failed: ' . $stmt->error);
             die("Insert failed: " . $stmt->error);
         }
+        $newId = $stmt->insert_id;
         $stmt->close();
+
+        // ensure notifications table exists, then insert notification
+        $mysqli->query(
+            "CREATE TABLE IF NOT EXISTS notifications (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                type VARCHAR(50) NOT NULL,
+                message TEXT NOT NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                is_read TINYINT(1) NOT NULL DEFAULT 0
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        );
+
+        $check = $mysqli->query("SHOW TABLES LIKE 'notifications'");
+        if ($check && $check->num_rows > 0) {
+            $notifStmt = $mysqli->prepare("INSERT INTO notifications (type, message) VALUES (?, ?)");
+            if ($notifStmt) {
+                $message = "New student added: " . $name . " (ID: " . (int)$newId . ")";
+                $type = "new_student";
+                $notifStmt->bind_param("ss", $type, $message);
+                if (!$notifStmt->execute()) {
+                    error_log('Notification insert failed: ' . $notifStmt->error);
+                }
+                $notifStmt->close();
+            } else {
+                error_log('Prepare notification failed: ' . $mysqli->error);
+            }
+        }
+        if ($check) $check->free();
+
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
     }
@@ -153,24 +207,23 @@ body {
 .header .tab {
   background: #fff; color: #2176bf;
   padding: 12px 28px; border-radius: 9px 9px 0 0;
-  margin-right: 25px; font-weight: bold;
+  margin-right: 20px; font-weight: bold;
 }
 .header .search-bar {
-  flex: .6; margin-left: auto; margin-right: 45px;
+  flex: .6; margin-left: auto; margin-right: 0px;
 }
 .header input[type="text"] {
-  width: 100%; padding: 8px 16px; font-size: 1em;
+  width: 90%; padding: 8px 16px; font-size: 1em;
   border-radius: 8px; border: none; outline: none;
   background: #f7f7f7;
 }
 .header .notify {
   font-size: 1.6em; color: #fff; position: relative; cursor: pointer;
 }
-.header .notify::after {
-  content: ''; position: absolute; top: 2px; right: -3px;
-  width: 12px; height: 12px; background: #f4282f;
-  border-radius: 50%; border: 2px solid #fff;
-}
+
+/* Notification dropdown tweaks */
+#notifyDropdown .notif-item { padding:10px 8px; border-bottom:1px solid #f2f2f2; font-size:0.95rem; color:#333; }
+#notifyDropdown .notif-item time { display:block; font-size:0.8rem; color:#999; margin-top:6px; }
 
 /* Table and forms */
 .table-section {
@@ -278,6 +331,19 @@ td input, td select {
 
   <div class="main">
 
+    <!-- SHARED NOTIFICATION BELL (outside all sections, always visible) -->
+    <div id="notifyBell" class="notifyBtn" tabindex="0" aria-haspopup="true" aria-expanded="false" style="position:fixed;top:20px;right:20px;cursor:pointer;z-index:150;">
+      <span style="font-size:24px;">🔔</span>
+      <span id="notifyCount" style="background:#ff3b30;color:#fff;font-weight:700;border-radius:12px;padding:2px 7px;font-size:12px;position:absolute;top:-8px;right:-10px;display:none;">0</span>
+
+      <div id="notifyDropdown" style="display:none;position:absolute;right:0;top:40px;width:320px;background:#fff;border:1px solid #e6e6e6;border-radius:8px;box-shadow:0 8px 20px rgba(0,0,0,0.08);z-index:200;padding:8px;">
+        <div id="notifyList" style="max-height:320px;overflow:auto;"></div>
+        <div style="text-align:center;padding-top:8px;">
+          <button id="markAllReadBtn" style="background:#1276b6;color:#fff;border:none;padding:8px 12px;border-radius:6px;cursor:pointer;">Mark all read</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ADD RECORD SECTION -->
     <div id="addRecordSection">
       <div class="header">
@@ -285,7 +351,6 @@ td input, td select {
         <div class="search-bar">
           <input type="text" placeholder="Search" id="searchInput" oninput="searchTable()" />
         </div>
-        <span class="notify">🔔</span>
       </div>
 
       <form method="POST" action="">
@@ -302,7 +367,7 @@ td input, td select {
                 <th>Offense</th>
                 <th>Remarks</th>
                 <th>Action Taken</th>
-                <th>Archive</th>
+                <th>Options</th>
               </tr>
             </thead>
             <tbody>
@@ -338,8 +403,20 @@ td input, td select {
                   echo "<td>" . htmlspecialchars($row['offense']) . "</td>";
                   echo "<td>" . htmlspecialchars($row['remarks']) . "</td>";
                   echo "<td>" . htmlspecialchars($row['action_taken']) . "</td>";
-                  // show a JS confirmation modal before archiving (no nested forms)
-                  echo "<td>";
+                  // show Edit + Archive buttons in same cell
+                  $dDate = htmlspecialchars($row['date'], ENT_QUOTES);
+                  $dName = htmlspecialchars($row['name'], ENT_QUOTES);
+                  $dSection = htmlspecialchars($row['section'], ENT_QUOTES);
+                  $dViolation = htmlspecialchars($row['violation_type'], ENT_QUOTES);
+                  $dOffense = htmlspecialchars($row['offense'], ENT_QUOTES);
+                  $dRemarks = htmlspecialchars($row['remarks'], ENT_QUOTES);
+                  $dAction = htmlspecialchars($row['action_taken'], ENT_QUOTES);
+
+                  echo "<td style='display:flex;gap:8px;justify-content:center;align-items:center;'>";
+                  echo "<button type='button' class='edit-btn' onclick='openEditModal(this)' 
+                          data-id='{$id}' data-date='{$dDate}' data-name='{$dName}' data-section='{$dSection}' 
+                          data-violation_type='{$dViolation}' data-offense='{$dOffense}' data-remarks='{$dRemarks}' 
+                          data-action_taken='{$dAction}' style='margin-right:6px;padding:6px 10px;border-radius:6px;border:none;background:#f0ad4e;color:#fff;cursor:pointer;'>Edit</button>";
                   echo "<button type='button' class='delete-btn' onclick='openArchiveModal({$id})'>Archive</button>";
                   echo "</td>";
                   echo "</tr>";
@@ -367,16 +444,38 @@ td input, td select {
         </div>
       </div>
     </div>
+
+    <!-- Edit Modal (place near other modals, e.g., after Archive Confirmation Modal) -->
+    <div class="modal-bg" id="editModal">
+      <div class="modal-card">
+        <h2>Edit Student</h2>
+        <form id="editForm">
+          <input type="hidden" name="id" id="edit_id" />
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <input type="date" name="date" id="edit_date" required />
+            <input type="text" name="name" id="edit_name" placeholder="Name" required />
+            <input type="text" name="section" id="edit_section" placeholder="Section" required />
+            <input type="text" name="violation_type" id="edit_violation_type" placeholder="Type of Violation" required />
+            <input type="text" name="offense" id="edit_offense" placeholder="Offense" required />
+            <input type="text" name="remarks" id="edit_remarks" placeholder="Remarks" required />
+            <input type="text" name="action_taken" id="edit_action_taken" placeholder="Action Taken" required />
+          </div>
+          <div class="modal-actions" style="margin-top:18px;">
+            <button class="btn-cancel" type="button" onclick="closeEditModal()">Cancel</button>
+            <button class="btn-delete" type="submit">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
     </div>
 
     <!-- ARCHIVE SECTION -->
-    <div id="archiveSection">
+    <div id="archiveSection" style="display:none;">
       <div class="header">
         <div class="tab">Archive</div>
         <div class="search-bar">
           <input type="text" placeholder="Search Archive" id="archiveSearchInput" oninput="searchArchiveTable()" />
         </div>
-        <span class="notify">🔔</span>
       </div>
 
       <div class="table-section">
@@ -391,7 +490,7 @@ td input, td select {
               <th>Offense</th>
               <th>Remarks</th>
               <th>Action Taken</th>
-              <th>Actions</th>
+              <th>Options</th>
             </tr>
           </thead>
           <tbody>
@@ -427,13 +526,12 @@ td input, td select {
     </div>
 
     <!-- REPORT SECTION -->
-    <div id="reportSection">
+    <div id="reportSection" style="display:none;">
       <div class="header">
         <div class="tab">Report</div>
         <div class="search-bar">
           <input type="text" placeholder="Search" id="reportSearchInput" oninput="searchReportTable()" />
         </div>
-        <span class="notify">🔔</span>
       </div>
 
       <form method="POST" action="">
@@ -482,12 +580,10 @@ td input, td select {
     </div>
 
     <!-- PRINT SECTION -->
-    <div id="printSection">
+    <div id="printSection" style="display:none;">
       <div class="header">
         <div class="tab">Print PDF</div>
-        <div class="search-bar">
-        </div>
-        <span class="notify">🔔</span>
+        <div class="search-bar"></div>
       </div>
 
       <img src="Do.png" alt="Admission Slip" style="padding: 25px; max-width:450px; width:80%; margin-bottom:16px; display:block; margin-left:auto; margin-right:auto;">
@@ -609,6 +705,158 @@ function submitArchive() {
   // optional: disable button or show spinner here
   document.getElementById('archiveForm').submit();
 }
+
+// Open edit modal and populate values from button dataset
+function openEditModal(btn) {
+  const d = btn.dataset;
+  document.getElementById('edit_id').value = d.id || '';
+  document.getElementById('edit_date').value = d.date || '';
+  document.getElementById('edit_name').value = d.name || '';
+  document.getElementById('edit_section').value = d.section || '';
+  document.getElementById('edit_violation_type').value = d.violation_type || '';
+  document.getElementById('edit_offense').value = d.offense || '';
+  document.getElementById('edit_remarks').value = d.remarks || '';
+  document.getElementById('edit_action_taken').value = d.action_taken || '';
+  document.getElementById('editModal').classList.add('show');
+}
+
+function closeEditModal() {
+  document.getElementById('editModal').classList.remove('show');
+}
+
+// submit edit form via AJAX; update table row in-place on success
+document.getElementById('editForm').addEventListener('submit', async function(e) {
+  e.preventDefault();
+  const id = document.getElementById('edit_id').value;
+  const payload = new URLSearchParams();
+  payload.append('updateRecord', '1');
+  payload.append('id', id);
+  payload.append('date', document.getElementById('edit_date').value);
+  payload.append('name', document.getElementById('edit_name').value);
+  payload.append('section', document.getElementById('edit_section').value);
+  payload.append('violation_type', document.getElementById('edit_violation_type').value);
+  payload.append('offense', document.getElementById('edit_offense').value);
+  payload.append('remarks', document.getElementById('edit_remarks').value);
+  payload.append('action_taken', document.getElementById('edit_action_taken').value);
+
+  try {
+    const res = await fetch(location.pathname, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: payload.toString()
+    });
+    const data = await res.json();
+    if (data && data.success) {
+      // update the row in the table
+      const editBtn = document.querySelector("button.edit-btn[data-id='" + id + "']");
+      if (editBtn) {
+        const tr = editBtn.closest('tr');
+        if (tr) {
+          tr.cells[1].textContent = document.getElementById('edit_date').value;
+          tr.cells[2].textContent = document.getElementById('edit_name').value;
+          tr.cells[3].textContent = document.getElementById('edit_section').value;
+          tr.cells[4].textContent = document.getElementById('edit_violation_type').value;
+          tr.cells[5].textContent = document.getElementById('edit_offense').value;
+          tr.cells[6].textContent = document.getElementById('edit_remarks').value;
+          tr.cells[7].textContent = document.getElementById('edit_action_taken').value;
+          // update data-* attributes on the edit button so future edits use updated values
+          editBtn.dataset.date = document.getElementById('edit_date').value;
+          editBtn.dataset.name = document.getElementById('edit_name').value;
+          editBtn.dataset.section = document.getElementById('edit_section').value;
+          editBtn.dataset.violation_type = document.getElementById('edit_violation_type').value;
+          editBtn.dataset.offense = document.getElementById('edit_offense').value;
+          editBtn.dataset.remarks = document.getElementById('edit_remarks').value;
+          editBtn.dataset.action_taken = document.getElementById('edit_action_taken').value;
+        }
+      }
+      closeEditModal();
+    } else {
+      alert('Update failed: ' + (data.error || 'unknown error'));
+    }
+  } catch (err) {
+    console.error(err);
+    alert('Update request failed.');
+  }
+});
+
+async function fetchNotifications() {
+  try {
+    const res = await fetch('notification.php?action=list&t=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const countEl = document.getElementById('notifyCount');
+    const listEl = document.getElementById('notifyList');
+
+    if (data.unread_count && data.unread_count > 0) {
+      countEl.style.display = 'inline-block';
+      countEl.textContent = data.unread_count;
+    } else {
+      countEl.style.display = 'none';
+    }
+
+    listEl.innerHTML = '';
+    if (data.notifications && data.notifications.length) {
+      data.notifications.forEach(n => {
+        const item = document.createElement('div');
+        item.className = 'notif-item';
+        item.setAttribute('data-id', n.id);
+        item.style.cursor = 'pointer';
+        item.innerHTML = '<div style="font-weight:600;">' + (n.message) + '</div><time>' + n.created_at + '</time>';
+        item.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const id = item.getAttribute('data-id');
+          try {
+            await fetch('notification.php', {
+              method: 'POST',
+              headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+              body: 'action=mark_read&id=' + encodeURIComponent(id)
+            });
+          } catch (err) { console.error(err); }
+          item.remove();
+          fetchNotifications();
+        });
+        listEl.appendChild(item);
+      });
+    } else {
+      listEl.innerHTML = '<div style="padding:12px;text-align:center;color:#666;">No notifications</div>';
+    }
+  } catch (err) { console.error('fetchNotifications error', err); }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const bell = document.getElementById('notifyBell');
+  const dropdown = document.getElementById('notifyDropdown');
+  const markAllBtn = document.getElementById('markAllReadBtn');
+
+  // initial fetch and polling
+  fetchNotifications();
+  setInterval(fetchNotifications, 5000);
+
+  // toggle dropdown
+  bell.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const open = dropdown.style.display === 'block';
+    dropdown.style.display = open ? 'none' : 'block';
+    bell.setAttribute('aria-expanded', String(!open));
+  });
+
+  // mark all read button
+  markAllBtn.addEventListener('click', async () => {
+    try {
+      await fetch('notification.php', { method: 'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body: 'action=mark_all_read' });
+    } catch (err) { console.error(err); }
+    fetchNotifications();
+    dropdown.style.display = 'none';
+  });
+
+  // close dropdown when clicking outside
+  document.addEventListener('click', (e) => {
+    if (!bell.contains(e.target) && !dropdown.contains(e.target)) {
+      dropdown.style.display = 'none';
+      bell.setAttribute('aria-expanded','false');
+    }
+  });
+});
 </script>
 
 </body>
