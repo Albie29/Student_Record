@@ -12,6 +12,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         die("DB connect error: " . $mysqli->connect_error);
     }
 
+    // Create logs table if not exists
+    $mysqli->query("CREATE TABLE IF NOT EXISTS logs (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        action VARCHAR(50) NOT NULL,
+        details TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Create notifications table if not exists
+    $mysqli->query("CREATE TABLE IF NOT EXISTS notifications (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        type VARCHAR(50) NOT NULL,
+        message TEXT NOT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        is_read TINYINT(1) NOT NULL DEFAULT 0
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
     // --- NEW: update record via AJAX or form ---
     if (isset($_POST['updateRecord'])) {
         $id = (int)($_POST['id'] ?? 0);
@@ -23,11 +40,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $remarks = $_POST['remarks'] ?? '';
         $action_taken = $_POST['action_taken'] ?? '';
 
+        // Fetch current values so we can describe changed fields
+        $currentStmt = $mysqli->prepare("SELECT date, name, section, violation_type, offense, remarks, action_taken FROM students WHERE id = ?");
+        $currentStmt->bind_param("i", $id);
+        $currentStmt->execute();
+        $currentResult = $currentStmt->get_result();
+        $currentRow = $currentResult ? $currentResult->fetch_assoc() : null;
+        $currentStmt->close();
+
+        $changes = [];
+        if ($currentRow) {
+            if ($currentRow['date'] !== $date) {
+                $changes[] = "Date: '{$currentRow['date']}' → '{$date}'";
+            }
+            if ($currentRow['name'] !== $name) {
+                $changes[] = "Name: '{$currentRow['name']}' → '{$name}'";
+            }
+            if ($currentRow['section'] !== $section) {
+                $changes[] = "Section: '{$currentRow['section']}' → '{$section}'";
+            }
+            if ($currentRow['violation_type'] !== $violation_type) {
+                $changes[] = "Violation type: '{$currentRow['violation_type']}' → '{$violation_type}'";
+            }
+            if ($currentRow['offense'] !== $offense) {
+                $changes[] = "Offense: '{$currentRow['offense']}' → '{$offense}'";
+            }
+            if ($currentRow['remarks'] !== $remarks) {
+                $changes[] = "Remarks: '{$currentRow['remarks']}' → '{$remarks}'";
+            }
+            if ($currentRow['action_taken'] !== $action_taken) {
+                $changes[] = "Action taken: '{$currentRow['action_taken']}' → '{$action_taken}'";
+            }
+        }
+
         $stmt = $mysqli->prepare("UPDATE students SET date = ?, name = ?, section = ?, violation_type = ?, offense = ?, remarks = ?, action_taken = ? WHERE id = ?");
         $stmt->bind_param("sssssssi", $date, $name, $section, $violation_type, $offense, $remarks, $action_taken, $id);
         if (!$stmt->execute()) {
             echo json_encode(['success' => false, 'error' => $stmt->error]);
         } else {
+            $logStmt = $mysqli->prepare("INSERT INTO logs (action, details) VALUES ('edit', ?)");
+            $logDetails = "Edited student ID: $id";
+            if (!empty($changes)) {
+                $logDetails .= "; " . implode('; ', $changes);
+            }
+            $logStmt->bind_param("s", $logDetails);
+            $logStmt->execute();
+            $logStmt->close();
+
+            $notifStmt = $mysqli->prepare("INSERT INTO notifications (type, message) VALUES (?, ?)");
+            $notifMessage = "Student ID $id updated: " . (empty($changes) ? 'no visible data changes' : implode('; ', $changes));
+            $notifType = 'student_edit';
+            $notifStmt->bind_param("ss", $notifType, $notifMessage);
+            $notifStmt->execute();
+            $notifStmt->close();
+
             echo json_encode(['success' => true]);
         }
         $stmt->close();
@@ -45,14 +111,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $remarks = $_POST['remarks'] ?? '';
         $action_taken = $_POST['action_taken'] ?? '';
 
-        $stmt = $mysqli->prepare("INSERT INTO students (date, name, section, violation_type, offense, remarks, action_taken, archived) VALUES (?, ?, ?, ?, ?, ?, ?, 0)");
-        $stmt->bind_param("sssssss", $date, $name, $section, $violation_type, $offense, $remarks, $action_taken);
+        // Calculate next ID
+        $result = $mysqli->query("SELECT COALESCE(MAX(id), 0) + 1 as new_id FROM students");
+        $newId = $result->fetch_assoc()['new_id'];
+        $result->free();
+
+        $stmt = $mysqli->prepare("INSERT INTO students (id, date, name, section, violation_type, offense, remarks, action_taken, archived) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)");
+        $stmt->bind_param("isssssss", $newId, $date, $name, $section, $violation_type, $offense, $remarks, $action_taken);
         if (!$stmt->execute()) {
             error_log('Student insert failed: ' . $stmt->error);
             die("Insert failed: " . $stmt->error);
         }
-        $newId = $stmt->insert_id;
         $stmt->close();
+
+        // Log the add action
+        $logStmt = $mysqli->prepare("INSERT INTO logs (action, details) VALUES ('add', ?)");
+        $logDetails = "Added student: $name (ID: $newId)";
+        $logStmt->bind_param("s", $logDetails);
+        $logStmt->execute();
+        $logStmt->close();
 
         // ensure notifications table exists, then insert notification
         $mysqli->query(
@@ -92,6 +169,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt = $mysqli->prepare("UPDATE students SET archived = 1 WHERE id = ?");
         $stmt->bind_param("i", $archiveId);
         $stmt->execute();
+        $logStmt = $mysqli->prepare("INSERT INTO logs (action, details) VALUES ('archive', ?)");
+        $logDetails = "Archived student ID: $archiveId";
+        $logStmt->bind_param("s", $logDetails);
+        $logStmt->execute();
+        $logStmt->close();
         $stmt->close();
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
@@ -103,6 +185,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt = $mysqli->prepare("UPDATE students SET archived = 0 WHERE id = ?");
         $stmt->bind_param("i", $restoreId);
         $stmt->execute();
+        $logStmt = $mysqli->prepare("INSERT INTO logs (action, details) VALUES ('restore', ?)");
+        $logDetails = "Restored student ID: $restoreId";
+        $logStmt->bind_param("s", $logDetails);
+        $logStmt->execute();
+        $logStmt->close();
         $stmt->close();
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
@@ -115,6 +202,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt->bind_param("i", $deleteId);
         $stmt->execute();
         $stmt->close();
+
+        // Renumber IDs to be sequential
+        $mysqli->query("SET @new_id = 0");
+        $mysqli->query("UPDATE students SET id = (@new_id := @new_id + 1) ORDER BY id");
+
+        // Reset auto-increment
+        $result = $mysqli->query("SELECT MAX(id) FROM students");
+        if ($result) {
+            $maxId = $result->fetch_row()[0] ?? 0;
+            $mysqli->query("ALTER TABLE students AUTO_INCREMENT = " . ($maxId + 1));
+            $result->free();
+        }
+
+        // Log the delete action
+        $logStmt = $mysqli->prepare("INSERT INTO logs (action, details) VALUES ('delete', ?)");
+        $logDetails = "Permanently deleted student ID: $deleteId";
+        $logStmt->bind_param("s", $logDetails);
+        $logStmt->execute();
+        $logStmt->close();
+
         header("Location: " . $_SERVER['PHP_SELF']);
         exit();
     }
@@ -212,6 +319,14 @@ body {
 .header .search-bar {
   flex: .6; margin-left: auto; margin-right: 0px;
 }
+.header .filters {
+  margin-left: 20px;
+}
+.header select {
+  padding: 8px 12px; font-size: 1em;
+  border-radius: 8px; border: none; outline: none;
+  background: #f7f7f7;
+}
 .header input[type="text"] {
   width: 90%; padding: 8px 16px; font-size: 1em;
   border-radius: 8px; border: none; outline: none;
@@ -237,6 +352,12 @@ table {
 th, td {
   border: 1px solid #c9c9c9;
   padding: 7px 8px; text-align: center;
+}
+.editable-cell {
+  cursor: pointer;
+}
+.editable-cell:hover {
+  background: rgba(2, 100, 200, 0.06);
 }
 th {
   background: #1276b6;
@@ -265,9 +386,27 @@ td input, td select {
   flex: 1;
   display: block;
 }
-#archiveSection, #reportSection, #printSection {
+#archiveSection, #reportSection, #printSection, #historySection {
   flex: 1;
   display: none;
+}
+
+/* History table styling */
+#historySection .table-section {
+  padding: 20px;
+}
+#historySection table {
+  min-width: 780px;
+}
+#historySection tbody tr:nth-child(even) {
+  background: #f8fbff;
+}
+#historySection td.details,
+#historySection th.details {
+  text-align: left;
+  max-width: 420px;
+  white-space: normal;
+  word-break: break-word;
 }
 
 /* Modal */
@@ -322,10 +461,11 @@ td input, td select {
       <h2><?= htmlspecialchars($_SESSION['name'] ?? $_SESSION['email'] ?? 'User'); ?></h2>
     </div>
     <hr>
-    <button class="selected" onclick="showSection('addRecordSection')">Add Record</button>
+    <button class="selected" onclick="showSection('addRecordSection')">Students</button>
     <button onclick="showSection('reportSection')">Report</button>
     <button onclick="showSection('printSection')">Print PDF</button>
     <button onclick="showSection('archiveSection')">Archive</button>
+    <button onclick="showSection('historySection')">History Logs</button>
     <button class="logout" onclick="openLogoutModal()"><span>➜</span> Logout</button>
   </div>
 
@@ -348,8 +488,17 @@ td input, td select {
     <div id="addRecordSection">
       <div class="header">
         <div class="tab">Students List</div>
+        <div class="filters">
+          <select id="courseFilter" onchange="filterTable()">
+            <option value="">All Courses</option>
+            <option value="BSIT">BSIT</option>
+            <option value="BSOM">BSOM</option>
+            <option value="BSHM">BSHM</option>
+            <option value="BSTM">BSTM</option>
+          </select>
+        </div>
         <div class="search-bar">
-          <input type="text" placeholder="Search" id="searchInput" oninput="searchTable()" />
+          <input type="text" placeholder="Search" id="searchInput" oninput="filterTable()" />
         </div>
       </div>
 
@@ -367,7 +516,6 @@ td input, td select {
                 <th>Offense</th>
                 <th>Remarks</th>
                 <th>Action Taken</th>
-                <th>Options</th>
               </tr>
             </thead>
             <tbody>
@@ -380,9 +528,7 @@ td input, td select {
                 <td><input type="text" name="offense" placeholder="ex. 1st Offense" required></td>
                 <td><input type="text" name="remarks" placeholder="Remarks" required></td>
                 <td><input type="text" name="action_taken" placeholder="Action Taken" required></td>
-                <td>
-                  <button type="submit" name="addRecord" style="background:#16d05f;color:#fff;border:none;padding:6px 10px;border-radius:6px;">Add</button>
-                </td>
+                <td><button type="submit" name="addRecord" style="background:#16d05f;color:#fff;border:none;padding:6px 10px;border-radius:6px;">Add</button></td>
               </tr>
 
               <?php
@@ -394,16 +540,6 @@ td input, td select {
               $result = $mysqli->query($query);
               while ($row = $result->fetch_assoc()) {
                   $id = (int)$row['id'];
-                  echo "<tr>";
-                  echo "<td>{$id}</td>";
-                  echo "<td>" . htmlspecialchars($row['date']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['name']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['section']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['violation_type']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['offense']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['remarks']) . "</td>";
-                  echo "<td>" . htmlspecialchars($row['action_taken']) . "</td>";
-                  // show Edit + Archive buttons in same cell
                   $dDate = htmlspecialchars($row['date'], ENT_QUOTES);
                   $dName = htmlspecialchars($row['name'], ENT_QUOTES);
                   $dSection = htmlspecialchars($row['section'], ENT_QUOTES);
@@ -411,14 +547,17 @@ td input, td select {
                   $dOffense = htmlspecialchars($row['offense'], ENT_QUOTES);
                   $dRemarks = htmlspecialchars($row['remarks'], ENT_QUOTES);
                   $dAction = htmlspecialchars($row['action_taken'], ENT_QUOTES);
-
-                  echo "<td style='display:flex;gap:8px;justify-content:center;align-items:center;'>";
-                  echo "<button type='button' class='edit-btn' onclick='openEditModal(this)' 
-                          data-id='{$id}' data-date='{$dDate}' data-name='{$dName}' data-section='{$dSection}' 
-                          data-violation_type='{$dViolation}' data-offense='{$dOffense}' data-remarks='{$dRemarks}' 
-                          data-action_taken='{$dAction}' style='margin-right:6px;padding:6px 10px;border-radius:6px;border:none;background:#f0ad4e;color:#fff;cursor:pointer;'>Edit</button>";
-                  echo "<button type='button' class='delete-btn' onclick='openArchiveModal({$id})'>Archive</button>";
-                  echo "</td>";
+                  
+                  echo "<tr data-id='{$id}' data-date='{$dDate}' data-name='{$dName}' data-section='{$dSection}' data-violation_type='{$dViolation}' data-offense='{$dOffense}' data-remarks='{$dRemarks}' data-action_taken='{$dAction}'>";
+                  echo "<td>{$id}</td>";
+                  echo "<td>" . htmlspecialchars($row['date']) . "</td>";
+                  echo "<td class='editable-cell' onclick='onStudentNameClick(this)'>" . htmlspecialchars($row['name']) . "</td>";
+                  echo "<td>" . htmlspecialchars($row['section']) . "</td>";
+                  echo "<td>" . htmlspecialchars($row['violation_type']) . "</td>";
+                  echo "<td>" . htmlspecialchars($row['offense']) . "</td>";
+                  echo "<td>" . htmlspecialchars($row['remarks']) . "</td>";
+                  echo "<td>" . htmlspecialchars($row['action_taken']) . "</td>";
+                  echo "<td style='display:none;'></td>";
                   echo "</tr>";
               }
               $mysqli->close();
@@ -450,7 +589,7 @@ td input, td select {
       <div class="modal-card">
         <h2>Edit Student</h2>
         <form id="editForm">
-          <input type="hidden" name="id" id="edit_id" />
+          <input type="hidden" name="id" id="edit_id" data-original-id="" />
           <div style="display:flex;flex-direction:column;gap:10px;">
             <input type="date" name="date" id="edit_date" required />
             <input type="text" name="name" id="edit_name" placeholder="Name" required />
@@ -462,6 +601,7 @@ td input, td select {
           </div>
           <div class="modal-actions" style="margin-top:18px;">
             <button class="btn-cancel" type="button" onclick="closeEditModal()">Cancel</button>
+            <button class="btn-delete" type="button" onclick="submitArchiveFromModal()" style="background:#f4282f;">Archive</button>
             <button class="btn-delete" type="submit">Save</button>
           </div>
         </form>
@@ -473,8 +613,17 @@ td input, td select {
     <div id="archiveSection" style="display:none;">
       <div class="header">
         <div class="tab">Archive</div>
+        <div class="filters">
+          <select id="archiveCourseFilter" onchange="filterArchiveTable()">
+            <option value="">All Courses</option>
+            <option value="BSIT">BSIT</option>
+            <option value="BSOM">BSOM</option>
+            <option value="BSHM">BSHM</option>
+            <option value="BSTM">BSTM</option>
+          </select>
+        </div>
         <div class="search-bar">
-          <input type="text" placeholder="Search Archive" id="archiveSearchInput" oninput="searchArchiveTable()" />
+          <input type="text" placeholder="Search Archive" id="archiveSearchInput" oninput="filterArchiveTable()" />
         </div>
       </div>
 
@@ -529,8 +678,17 @@ td input, td select {
     <div id="reportSection" style="display:none;">
       <div class="header">
         <div class="tab">Report</div>
+        <div class="filters">
+          <select id="reportCourseFilter" onchange="filterReportTable()">
+            <option value="">All Courses</option>
+            <option value="BSIT">BSIT</option>
+            <option value="BSOM">BSOM</option>
+            <option value="BSHM">BSHM</option>
+            <option value="BSTM">BSTM</option>
+          </select>
+        </div>
         <div class="search-bar">
-          <input type="text" placeholder="Search" id="reportSearchInput" oninput="searchReportTable()" />
+          <input type="text" placeholder="Search" id="reportSearchInput" oninput="filterReportTable()" />
         </div>
       </div>
 
@@ -595,6 +753,42 @@ td input, td select {
     </div>
     </div>
 
+    <!-- HISTORY SECTION -->
+    <div id="historySection" style="display:none;">
+      <div class="header">
+        <div class="tab">History Logs</div>
+      </div>
+
+      <div class="table-section">
+        <table>
+          <thead>
+            <tr>
+              <th>Action</th>
+              <th class="details">Details</th>
+              <th>Timestamp</th>
+            </tr>
+          </thead>
+          <tbody>
+            <?php
+            $mysqli = new mysqli("localhost", "root", "", "student_list");
+            if ($mysqli->connect_error) {
+                die("Connection failed: " . $mysqli->connect_error);
+            }
+            $result = $mysqli->query("SELECT action, details, DATE_FORMAT(created_at, '%Y-%m-%d %h:%i:%s %p') AS created_at FROM logs ORDER BY created_at DESC");
+            while ($row = $result->fetch_assoc()) {
+                echo "<tr>";
+                echo "<td>" . htmlspecialchars($row['action']) . "</td>";
+                echo "<td class='details'>" . htmlspecialchars($row['details']) . "</td>";
+                echo "<td>" . htmlspecialchars($row['created_at']) . "</td>";
+                echo "</tr>";
+            }
+            $mysqli->close();
+            ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
 <!-- LOGOUT MODAL -->
 <div class="modal-bg" id="logoutModal">
   <div class="modal-card">
@@ -614,6 +808,7 @@ function showSection(sectionId) {
     document.getElementById('reportSection').style.display = 'none';
     document.getElementById('printSection').style.display = 'none';
     document.getElementById('archiveSection').style.display = 'none';
+    document.getElementById('historySection').style.display = 'none';
 
     // Show selected section
     document.getElementById(sectionId).style.display = 'block';
@@ -629,55 +824,77 @@ function showSection(sectionId) {
     }
 }
 
-function searchTable() {
+function filterTable() {
     let input = document.getElementById('searchInput').value.toLowerCase();
+    let course = document.getElementById('courseFilter').value.toLowerCase();
     let table = document.getElementById('studentsTable');
     let trs = table.getElementsByTagName('tr');
 
     for (let i = 1; i < trs.length; i++) {
-        let show = false;
-        for (let j = 1; j < trs[i].cells.length - 1; j++) {
-            let txt = trs[i].cells[j].textContent.toLowerCase();
-            if (txt.indexOf(input) !== -1) {
-                show = true;
-                break;
+        let show = true;
+        // Check course filter (section is column 3)
+        if (course && !trs[i].cells[3].textContent.toLowerCase().includes(course)) {
+            show = false;
+        }
+        // Check search
+        if (show && input) {
+            show = false;
+            for (let j = 1; j < trs[i].cells.length - 1; j++) {
+                let txt = trs[i].cells[j].textContent.toLowerCase();
+                if (txt.indexOf(input) !== -1) {
+                    show = true;
+                    break;
+                }
             }
         }
         trs[i].style.display = show ? '' : 'none';
     }
 }
 
-function searchArchiveTable() {
+function filterArchiveTable() {
     let input = document.getElementById('archiveSearchInput').value.toLowerCase();
+    let course = document.getElementById('archiveCourseFilter').value.toLowerCase();
     let table = document.getElementById('archiveTable');
     let trs = table.getElementsByTagName('tr');
 
     for (let i = 1; i < trs.length; i++) {
-        let show = false;
-        for (let j = 1; j < trs[i].cells.length - 1; j++) {
-            let txt = trs[i].cells[j].textContent.toLowerCase();
-            if (txt.indexOf(input) !== -1) {
-                show = true;
-                break;
+        let show = true;
+        if (course && !trs[i].cells[3].textContent.toLowerCase().includes(course)) {
+            show = false;
+        }
+        if (show && input) {
+            show = false;
+            for (let j = 1; j < trs[i].cells.length - 1; j++) {
+                let txt = trs[i].cells[j].textContent.toLowerCase();
+                if (txt.indexOf(input) !== -1) {
+                    show = true;
+                    break;
+                }
             }
         }
         trs[i].style.display = show ? '' : 'none';
     }
 }
 
-// This allows to search the report table
-function searchReportTable() {
+function filterReportTable() {
     let input = document.getElementById('reportSearchInput').value.toLowerCase();
+    let course = document.getElementById('reportCourseFilter').value.toLowerCase();
     let table = document.getElementById('reportTable');
     let trs = table.getElementsByTagName('tr');
 
     for (let i = 1; i < trs.length; i++) {
-        let show = false;
-        for (let j = 1; j < trs[i].cells.length; j++) {
-            let txt = trs[i].cells[j].textContent.toLowerCase();
-            if (txt.indexOf(input) !== -1) {
-                show = true;
-                break;
+        let show = true;
+        if (course && !trs[i].cells[3].textContent.toLowerCase().includes(course)) {
+            show = false;
+        }
+        if (show && input) {
+            show = false;
+            for (let j = 1; j < trs[i].cells.length; j++) {
+                let txt = trs[i].cells[j].textContent.toLowerCase();
+                if (txt.indexOf(input) !== -1) {
+                    show = true;
+                    break;
+                }
             }
         }
         trs[i].style.display = show ? '' : 'none';
@@ -710,6 +927,7 @@ function submitArchive() {
 function openEditModal(btn) {
   const d = btn.dataset;
   document.getElementById('edit_id').value = d.id || '';
+  document.getElementById('edit_id').dataset.originalId = d.id || '';
   document.getElementById('edit_date').value = d.date || '';
   document.getElementById('edit_name').value = d.name || '';
   document.getElementById('edit_section').value = d.section || '';
@@ -718,6 +936,29 @@ function openEditModal(btn) {
   document.getElementById('edit_remarks').value = d.remarks || '';
   document.getElementById('edit_action_taken').value = d.action_taken || '';
   document.getElementById('editModal').classList.add('show');
+}
+
+function submitArchiveFromModal() {
+  const id = document.getElementById('edit_id').dataset.originalId;
+  if (confirm('Are you sure you want to archive this student?')) {
+    document.getElementById('archive_id_input').value = id;
+    document.getElementById('archiveForm').submit();
+  }
+}
+
+function onStudentNameClick(cell) {
+  const tr = cell.closest('tr');
+  if (!tr) return;
+  const btn = document.createElement('button');
+  btn.dataset.id = tr.dataset.id;
+  btn.dataset.date = tr.dataset.date;
+  btn.dataset.name = tr.dataset.name;
+  btn.dataset.section = tr.dataset.section;
+  btn.dataset.violation_type = tr.dataset.violation_type;
+  btn.dataset.offense = tr.dataset.offense;
+  btn.dataset.remarks = tr.dataset.remarks;
+  btn.dataset.action_taken = tr.dataset.action_taken;
+  openEditModal(btn);
 }
 
 function closeEditModal() {
@@ -748,26 +989,23 @@ document.getElementById('editForm').addEventListener('submit', async function(e)
     const data = await res.json();
     if (data && data.success) {
       // update the row in the table
-      const editBtn = document.querySelector("button.edit-btn[data-id='" + id + "']");
-      if (editBtn) {
-        const tr = editBtn.closest('tr');
-        if (tr) {
-          tr.cells[1].textContent = document.getElementById('edit_date').value;
-          tr.cells[2].textContent = document.getElementById('edit_name').value;
-          tr.cells[3].textContent = document.getElementById('edit_section').value;
-          tr.cells[4].textContent = document.getElementById('edit_violation_type').value;
-          tr.cells[5].textContent = document.getElementById('edit_offense').value;
-          tr.cells[6].textContent = document.getElementById('edit_remarks').value;
-          tr.cells[7].textContent = document.getElementById('edit_action_taken').value;
-          // update data-* attributes on the edit button so future edits use updated values
-          editBtn.dataset.date = document.getElementById('edit_date').value;
-          editBtn.dataset.name = document.getElementById('edit_name').value;
-          editBtn.dataset.section = document.getElementById('edit_section').value;
-          editBtn.dataset.violation_type = document.getElementById('edit_violation_type').value;
-          editBtn.dataset.offense = document.getElementById('edit_offense').value;
-          editBtn.dataset.remarks = document.getElementById('edit_remarks').value;
-          editBtn.dataset.action_taken = document.getElementById('edit_action_taken').value;
-        }
+      const tr = document.querySelector(`tr[data-id='${id}']`);
+      if (tr) {
+        tr.cells[1].textContent = document.getElementById('edit_date').value;
+        tr.cells[2].textContent = document.getElementById('edit_name').value;
+        tr.cells[3].textContent = document.getElementById('edit_section').value;
+        tr.cells[4].textContent = document.getElementById('edit_violation_type').value;
+        tr.cells[5].textContent = document.getElementById('edit_offense').value;
+        tr.cells[6].textContent = document.getElementById('edit_remarks').value;
+        tr.cells[7].textContent = document.getElementById('edit_action_taken').value;
+        // update data-* attributes on the row so future edits use updated values
+        tr.dataset.date = document.getElementById('edit_date').value;
+        tr.dataset.name = document.getElementById('edit_name').value;
+        tr.dataset.section = document.getElementById('edit_section').value;
+        tr.dataset.violation_type = document.getElementById('edit_violation_type').value;
+        tr.dataset.offense = document.getElementById('edit_offense').value;
+        tr.dataset.remarks = document.getElementById('edit_remarks').value;
+        tr.dataset.action_taken = document.getElementById('edit_action_taken').value;
       }
       closeEditModal();
     } else {

@@ -32,7 +32,7 @@ if ($action === 'list') {
 
     // latest notifications (limit 10)
     $list = [];
-    $q = $mysqli->query("SELECT id, type, message, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at, is_read FROM notifications ORDER BY created_at DESC LIMIT 10");
+    $q = $mysqli->query("SELECT id, type, message, DATE_FORMAT(created_at, '%Y-%m-%d %h:%i:%s %p') AS created_at, is_read FROM notifications ORDER BY created_at DESC LIMIT 10");
     if ($q) {
         while ($r = $q->fetch_assoc()) $list[] = $r;
         $q->free();
